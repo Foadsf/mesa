@@ -709,6 +709,10 @@ enum elk_message_target {
 
 #define HSW_BTI_STATELESS_LOCALLY_COHERENT 255
 #define HSW_BTI_STATELESS_NON_COHERENT 253
+/* Not a hardware value: only the low 8 bits (255) reach the message. It marks
+ * stateless access to a raw address, as opposed to the thread's scratch space.
+ */
+#define HSW_BTI_STATELESS_RAW_ADDRESS 0x1ff
 #define HSW_BTI_STATELESS_GLOBALLY_COHERENT 252
 #define HSW_BTI_STATELESS_LLC_COHERENT 251
 #define HSW_BTI_STATELESS_L3_UNCACHED 250

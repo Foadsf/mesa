@@ -42,6 +42,7 @@ struct crocus_context;
 struct blorp_batch;
 struct blorp_params;
 
+#define CROCUS_MAX_GLOBAL_BINDINGS 128
 #define CROCUS_MAX_TEXTURE_BUFFER_SIZE (1 << 27)
 #define CROCUS_MAX_TEXTURE_SAMPLERS 32
 /* CROCUS_MAX_ABOS and CROCUS_MAX_SSBOS must be the same. */
@@ -605,6 +606,12 @@ struct crocus_context {
       uint32_t last_grid[3];
       /** Reference to the BO containing the compute grid size */
       struct crocus_state_ref grid_size;
+
+      /** OpenCL global buffers the bound kernel may touch */
+      struct pipe_resource *global_bindings[CROCUS_MAX_GLOBAL_BINDINGS];
+
+      /** Size of the __local arguments of the last compute job */
+      uint32_t variable_shared_mem;
 
       /**
        * Array of aux usages for drawing, altered to account for any

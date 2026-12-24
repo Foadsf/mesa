@@ -625,6 +625,14 @@ crocus_resource_create_for_buffer(struct pipe_screen *pscreen,
       return NULL;
    }
 
+   /* OpenCL global memory: kernels see raw addresses */
+   if (screen->devinfo.verx10 == 75 && (templ->bind & PIPE_BIND_GLOBAL) &&
+       !(templ->flags & PIPE_RESOURCE_FLAG_FRONTEND_VM) &&
+       !crocus_bo_assign_fixed_vma(res->bo)) {
+      crocus_resource_destroy(pscreen, &res->base.b);
+      return NULL;
+   }
+
    return &res->base.b;
 }
 
@@ -771,7 +779,50 @@ crocus_resource_from_user_memory(struct pipe_screen *pscreen,
 
    util_range_add(&res->base.b, &res->valid_buffer_range, 0, templ->width0);
 
+   if (screen->devinfo.verx10 == 75 && (templ->bind & PIPE_BIND_GLOBAL) &&
+       !crocus_bo_assign_fixed_vma(res->bo)) {
+      crocus_resource_destroy(pscreen, &res->base.b);
+      return NULL;
+   }
+
    return &res->base.b;
+}
+
+static struct pipe_vm_allocation *
+crocus_alloc_vm(struct pipe_screen *pscreen, uint64_t start, uint64_t size)
+{
+   /* The SVM range is never used by the driver itself, so there is nothing to reserve. */
+   if (start < CROCUS_SVM_VMA_START || start + size > CROCUS_SVM_VMA_END)
+      return NULL;
+
+   struct pipe_vm_allocation *alloc = CALLOC_STRUCT(pipe_vm_allocation);
+   if (alloc) {
+      alloc->start = start;
+      alloc->size = size;
+   }
+   return alloc;
+}
+
+static void
+crocus_free_vm(struct pipe_screen *pscreen, struct pipe_vm_allocation *alloc)
+{
+   FREE(alloc);
+}
+
+static bool
+crocus_resource_assign_vma(struct pipe_screen *pscreen,
+                           struct pipe_resource *pres, uint64_t address)
+{
+   crocus_bo_set_svm_vma(((struct crocus_resource *)pres)->bo, address);
+   return true;
+}
+
+static uint64_t
+crocus_resource_get_address(struct pipe_screen *pscreen,
+                            struct pipe_resource *pres)
+{
+   struct crocus_resource *res = (struct crocus_resource *)pres;
+   return res->bo->gtt_offset + res->offset;
 }
 
 static struct pipe_resource *
@@ -1075,6 +1126,10 @@ crocus_invalidate_resource(struct pipe_context *ctx,
    struct crocus_resource *res = (void *) resource;
 
    if (resource->target != PIPE_BUFFER)
+      return;
+
+   /* Its address was handed out (OpenCL), so the storage can't be swapped. */
+   if (res->bo->kflags & EXEC_OBJECT_PINNED)
       return;
 
    /* If it's already invalidated, don't bother doing anything. */
@@ -1938,6 +1993,12 @@ crocus_init_screen_resource_functions(struct pipe_screen *pscreen)
    pscreen->resource_destroy = u_transfer_helper_resource_destroy;
    pscreen->memobj_create_from_handle = crocus_memobj_create_from_handle;
    pscreen->memobj_destroy = crocus_memobj_destroy;
+   if (((struct crocus_screen *)pscreen)->devinfo.verx10 == 75) {
+      pscreen->alloc_vm = crocus_alloc_vm;
+      pscreen->free_vm = crocus_free_vm;
+      pscreen->resource_assign_vma = crocus_resource_assign_vma;
+      pscreen->resource_get_address = crocus_resource_get_address;
+   }
 
    enum u_transfer_helper_flags transfer_flags = U_TRANSFER_HELPER_MSAA_MAP;
    if (screen->devinfo.ver >= 6) {

@@ -1177,6 +1177,8 @@ lower_surface_logical_send(const fs_builder &bld, elk_fs_inst *inst)
    const bool is_stateless =
       surface.file == IMM && (surface.ud == ELK_BTI_STATELESS ||
                               surface.ud == GFX8_BTI_STATELESS_NON_COHERENT);
+   const bool is_raw_address =
+      surface.file == IMM && surface.ud == HSW_BTI_STATELESS_RAW_ADDRESS;
 
    const bool has_side_effects = inst->has_side_effects();
 
@@ -1194,9 +1196,12 @@ lower_surface_logical_send(const fs_builder &bld, elk_fs_inst *inst)
     * Gfx11+ the header has been removed so we can only use predication.
     *
     * For all stateless A32 messages, we also need a header
+    *
+    * For raw addresses, its base offset (DWord 5) must be 0 and untyped
+    * messages take their channel mask from DWord 7.
     */
    elk_fs_reg header;
-   if (is_typed_access || is_stateless) {
+   if (is_typed_access || is_stateless || is_raw_address) {
       fs_builder ubld = bld.exec_all().group(8, 0);
       header = ubld.vgrf(ELK_REGISTER_TYPE_UD);
       if (is_stateless) {

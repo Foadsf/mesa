@@ -6249,7 +6249,8 @@ elk_fs_visitor::run_cs(bool allow_spilling)
 
    payload_ = new elk_cs_thread_payload(*this);
 
-   if (devinfo->platform == INTEL_PLATFORM_HSW && prog_data->total_shared > 0) {
+   if (devinfo->platform == INTEL_PLATFORM_HSW &&
+       (prog_data->total_shared > 0 || nir->info.cs.has_variable_shared_mem)) {
       /* Move SLM index from g0.0[27:24] to sr0.1[11:8] */
       const fs_builder abld = bld.exec_all().group(1, 0);
       abld.MOV(retype(elk_sr0_reg(1), ELK_REGISTER_TYPE_UW),

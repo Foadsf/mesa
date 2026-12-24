@@ -205,18 +205,24 @@ impl Platform {
 
         // Allocate 1/8 of the available VM. No specific reason for this limit. Might have to bump
         // this later, but it's probably fine as there is plenty of VM available.
-        let size = NonZeroU64::new((end.get() / 8).next_power_of_two())?;
-        if start > size {
-            return None;
-        }
+        // Devices with 32 bits of address space or less report exactly the range meant for SVM.
+        let (start, size) = if end.get() <= 1 << 32 {
+            (start, NonZeroU64::new(end.get().checked_sub(start.get())?)?)
+        } else {
+            let size = NonZeroU64::new((end.get() / 8).next_power_of_two())?;
+            if start > size {
+                return None;
+            }
+            (size, size)
+        };
 
         let mut allocs = Vec::new();
         for dev in devs {
-            allocs.push(dev.screen().alloc_vm(size, size)?);
+            allocs.push(dev.screen().alloc_vm(start, size)?);
         }
 
         Some(PlatformVM {
-            vm: Mutex::new(VM::new(size, size)),
+            vm: Mutex::new(VM::new(start, size)),
             _dev_allocs: allocs,
         })
     }

@@ -92,6 +92,9 @@ struct crocus_bo {
 
    uint64_t kflags;
 
+   /** gtt_offset came from bufmgr->fixed_vma and goes back there when the BO dies */
+   bool fixed_vma;
+
    /**
     * Kenel-assigned global name for this object
     *
@@ -352,5 +355,19 @@ int crocus_bo_export_gem_handle_for_device(struct crocus_bo *bo, int drm_fd,
 uint32_t crocus_bo_export_gem_handle(struct crocus_bo *bo);
 
 int drm_ioctl(int fd, unsigned long request, void *arg);
+
+/* Haswell has one 2 GB GPU address space for everybody. OpenCL needs buffers whose
+ * address never changes, so those are pinned: buffers placed by the driver go to
+ * the FIXED range, SVM buffers (placed by the frontend, same address as on the
+ * CPU) to the SVM range. Both stay clear of the top, where the kernel keeps its
+ * contexts, and leave the bottom to ordinary relocated buffers.
+ */
+#define CROCUS_FIXED_VMA_START (256ull << 20)
+#define CROCUS_FIXED_VMA_END   (768ull << 20)
+#define CROCUS_SVM_VMA_START   (768ull << 20)
+#define CROCUS_SVM_VMA_END     (1856ull << 20)
+
+bool crocus_bo_assign_fixed_vma(struct crocus_bo *bo);
+void crocus_bo_set_svm_vma(struct crocus_bo *bo, uint64_t address);
 
 #endif /* CROCUS_BUFMGR_H */

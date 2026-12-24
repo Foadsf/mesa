@@ -51,6 +51,9 @@
 #include "nir/tgsi_to_nir.h"
 #include "program/prog_instruction.h"
 
+/* Marks an "SSBO" access that is really an access to a raw address. */
+#define CROCUS_STATELESS_SSBO 0xffffffffu
+
 #define KEY_INIT_NO_ID()                              \
    .base.tex.swizzles[0 ... ELK_MAX_SAMPLERS - 1] = 0x688
 #define KEY_INIT()                                                        \
@@ -765,9 +768,15 @@ rewrite_src_with_bti(nir_builder *b, struct crocus_binding_table *bt,
                      nir_instr *instr, nir_src *src,
                      enum crocus_surface_group group)
 {
+   b->cursor = nir_before_instr(instr);
+   if (group == CROCUS_SURFACE_GROUP_SSBO && nir_src_is_const(*src) &&
+       nir_src_as_uint(*src) == CROCUS_STATELESS_SSBO) {
+      nir_src_rewrite(src, nir_imm_int(b, HSW_BTI_STATELESS_RAW_ADDRESS));
+      return;
+   }
+
    assert(bt->sizes[group] > 0);
 
-   b->cursor = nir_before_instr(instr);
    nir_def *bti;
    if (nir_src_is_const(*src)) {
       uint32_t index = nir_src_as_uint(*src);
@@ -787,6 +796,10 @@ static void
 mark_used_with_src(struct crocus_binding_table *bt, nir_src *src,
                    enum crocus_surface_group group)
 {
+   if (group == CROCUS_SURFACE_GROUP_SSBO && nir_src_is_const(*src) &&
+       nir_src_as_uint(*src) == CROCUS_STATELESS_SSBO)
+      return;
+
    assert(bt->sizes[group] > 0);
 
    if (nir_src_is_const(*src)) {
@@ -2894,6 +2907,74 @@ crocus_create_fs_state(struct pipe_context *ctx,
    return ish;
 }
 
+/**
+ * Haswell has no 64-bit address messages. Its data port does have a stateless
+ * mode, selected by a reserved binding table index, that takes a 32-bit address,
+ * and the compiler emits exactly that for an SSBO access to that index.
+ */
+static bool
+crocus_lower_global_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
+{
+   b->cursor = nir_before_instr(&intrin->instr);
+   nir_def *stateless = nir_imm_int(b, CROCUS_STATELESS_SSBO);
+
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant: {
+      nir_def *val =
+         nir_load_ssbo(b, intrin->def.num_components, intrin->def.bit_size,
+                       stateless, nir_u2u32(b, intrin->src[0].ssa),
+                       .access = nir_intrinsic_access(intrin),
+                       .align_mul = nir_intrinsic_align_mul(intrin),
+                       .align_offset = nir_intrinsic_align_offset(intrin));
+      nir_def_replace(&intrin->def, val);
+      return true;
+   }
+   case nir_intrinsic_store_global:
+      nir_store_ssbo(b, intrin->src[0].ssa, stateless,
+                     nir_u2u32(b, intrin->src[1].ssa),
+                     .write_mask = nir_intrinsic_write_mask(intrin),
+                     .access = nir_intrinsic_access(intrin),
+                     .align_mul = nir_intrinsic_align_mul(intrin),
+                     .align_offset = nir_intrinsic_align_offset(intrin));
+      nir_instr_remove(&intrin->instr);
+      return true;
+   case nir_intrinsic_global_atomic: {
+      nir_def *val =
+         nir_ssbo_atomic(b, intrin->def.bit_size, stateless,
+                         nir_u2u32(b, intrin->src[0].ssa), intrin->src[1].ssa,
+                         .access = nir_intrinsic_access(intrin),
+                         .atomic_op = nir_intrinsic_atomic_op(intrin));
+      nir_def_replace(&intrin->def, val);
+      return true;
+   }
+   case nir_intrinsic_global_atomic_swap: {
+      nir_def *val =
+         nir_ssbo_atomic_swap(b, intrin->def.bit_size, stateless,
+                              nir_u2u32(b, intrin->src[0].ssa),
+                              intrin->src[1].ssa, intrin->src[2].ssa,
+                              .access = nir_intrinsic_access(intrin),
+                              .atomic_op = nir_intrinsic_atomic_op(intrin));
+      nir_def_replace(&intrin->def, val);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static void
+crocus_get_compute_state_info(struct pipe_context *ctx, void *state,
+                              struct pipe_compute_state_object_info *info)
+{
+   struct crocus_screen *screen = (void *) ctx->screen;
+
+   info->max_threads = 32 * screen->devinfo.max_cs_workgroup_threads;
+   info->private_memory = 0;
+   info->preferred_simd_size = 16;
+   info->simd_sizes = 8 | 16 | 32;
+}
+
 static void *
 crocus_create_compute_state(struct pipe_context *ctx,
                             const struct pipe_compute_state *state)
@@ -2902,8 +2983,18 @@ crocus_create_compute_state(struct pipe_context *ctx,
 
    struct crocus_context *ice = (void *) ctx;
    struct crocus_screen *screen = (void *) ctx->screen;
+   nir_shader *nir = (void *) state->prog;
+
+   /* elk doesn't know OpenCL kernels, but from here on they are compute shaders. */
+   if (nir->info.stage == MESA_SHADER_KERNEL)
+      nir->info.stage = MESA_SHADER_COMPUTE;
+
+   if (screen->devinfo.verx10 == 75) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, crocus_lower_global_instr,
+               nir_metadata_control_flow, NULL);
+   }
    struct crocus_uncompiled_shader *ish =
-      crocus_create_uncompiled_shader(ctx, (void *) state->prog, NULL);
+      crocus_create_uncompiled_shader(ctx, nir, NULL);
 
    ish->nos |= (1ull << CROCUS_NOS_TEXTURES);
    // XXX: disallow more than 64KB of shared variables
@@ -3115,6 +3206,7 @@ crocus_init_program_functions(struct pipe_context *ctx)
    ctx->create_gs_state  = crocus_create_gs_state;
    ctx->create_fs_state  = crocus_create_fs_state;
    ctx->create_compute_state = crocus_create_compute_state;
+   ctx->get_compute_state_info = crocus_get_compute_state_info;
 
    ctx->delete_vs_state  = crocus_delete_vs_state;
    ctx->delete_tcs_state = crocus_delete_tcs_state;

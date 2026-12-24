@@ -73,6 +73,8 @@ fn get_enabled_devs() -> HashMap<String, u32> {
         "panfrost",
         #[cfg(rusticl_enable_radeonsi)]
         "radeonsi",
+        #[cfg(rusticl_enable_crocus)]
+        "crocus",
     ];
 
     // I wished we could use different iterators, but that's not really working out.

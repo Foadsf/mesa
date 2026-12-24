@@ -160,6 +160,10 @@ struct crocus_bufmgr {
     */
    struct list_head zombie_list;
 
+   /** Addresses for BOs that must not move (OpenCL global buffers) */
+   struct util_vma_heap fixed_vma;
+   simple_mtx_t fixed_vma_lock;
+
    bool has_llc:1;
    bool has_mmap_offset:1;
    bool has_tiling_uapi:1;
@@ -625,6 +629,12 @@ bo_close(struct crocus_bo *bo)
       }
    } else {
       assert(list_is_empty(&bo->exports));
+   }
+
+   if (bo->fixed_vma) {
+      simple_mtx_lock(&bufmgr->fixed_vma_lock);
+      util_vma_heap_free(&bufmgr->fixed_vma, bo->gtt_offset, bo->size);
+      simple_mtx_unlock(&bufmgr->fixed_vma_lock);
    }
 
    /* Close this object */
@@ -1174,6 +1184,8 @@ crocus_bufmgr_destroy(struct crocus_bufmgr *bufmgr)
 
    _mesa_hash_table_destroy(bufmgr->name_table, NULL);
    _mesa_hash_table_destroy(bufmgr->handle_table, NULL);
+   util_vma_heap_finish(&bufmgr->fixed_vma);
+   simple_mtx_destroy(&bufmgr->fixed_vma_lock);
 
    intel_virtio_unref_fd(bufmgr->fd);
 
@@ -1655,6 +1667,9 @@ crocus_bufmgr_create(struct intel_device_info *devinfo, int fd, bool bo_reuse)
    simple_mtx_init(&bufmgr->lock, mtx_plain);
 
    list_inithead(&bufmgr->zombie_list);
+   simple_mtx_init(&bufmgr->fixed_vma_lock, mtx_plain);
+   util_vma_heap_init(&bufmgr->fixed_vma, CROCUS_FIXED_VMA_START,
+                      CROCUS_FIXED_VMA_END - CROCUS_FIXED_VMA_START);
 
    bufmgr->has_llc = devinfo->has_llc;
    bufmgr->has_tiling_uapi = devinfo->has_tiling_uapi;
@@ -1732,4 +1747,43 @@ int
 crocus_bufmgr_get_fd(struct crocus_bufmgr *bufmgr)
 {
    return bufmgr->fd;
+}
+
+/**
+ * Give a BO an address that never changes (until the BO is destroyed).
+ * The BO must not be part of an unsubmitted batch.
+ */
+bool
+crocus_bo_assign_fixed_vma(struct crocus_bo *bo)
+{
+   struct crocus_bufmgr *bufmgr = bo->bufmgr;
+
+   if (bo->kflags & EXEC_OBJECT_PINNED)
+      return true;
+
+   simple_mtx_lock(&bufmgr->fixed_vma_lock);
+   uint64_t addr = util_vma_heap_alloc(&bufmgr->fixed_vma, bo->size, 4096);
+   simple_mtx_unlock(&bufmgr->fixed_vma_lock);
+   if (!addr)
+      return false;
+
+   /* A pinned BO must not go back to the cache of movable ones. */
+   bo->reusable = false;
+   bo->fixed_vma = true;
+   bo->gtt_offset = addr;
+   bo->kflags |= EXEC_OBJECT_PINNED;
+   return true;
+}
+
+/** Address chosen by the frontend (SVM); 0 gives it up again. */
+void
+crocus_bo_set_svm_vma(struct crocus_bo *bo, uint64_t address)
+{
+   assert(!bo->fixed_vma);
+   bo->reusable = false;
+   bo->gtt_offset = address;
+   if (address)
+      bo->kflags |= EXEC_OBJECT_PINNED;
+   else
+      bo->kflags &= ~EXEC_OBJECT_PINNED;
 }

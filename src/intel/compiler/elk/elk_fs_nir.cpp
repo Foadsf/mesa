@@ -4776,7 +4776,8 @@ fs_nir_emit_intrinsic(nir_to_elk_state &ntb,
       if (opcode == ELK_OPCODE_NOP)
          break;
 
-      if (s.nir->info.shared_size > 0) {
+      if (s.nir->info.shared_size > 0 ||
+          s.nir->info.cs.has_variable_shared_mem) {
          assert(mesa_shader_stage_uses_workgroup(s.stage));
       } else {
          slm_fence = false;

@@ -91,6 +91,7 @@
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
+#include "util/log.h"
 #include "util/format/u_format.h"
 #include "util/half_float.h"
 #include "util/u_dual_blend.h"
@@ -8058,11 +8059,48 @@ crocus_upload_render_state(struct crocus_context *ice,
 #if GFX_VER >= 7
 
 static void
+crocus_set_global_binding(struct pipe_context *ctx,
+                          unsigned start_slot, unsigned count,
+                          struct pipe_resource **resources,
+                          uint32_t **handles)
+{
+   struct crocus_context *ice = (struct crocus_context *) ctx;
+
+   assert(start_slot + count <= CROCUS_MAX_GLOBAL_BINDINGS);
+   for (unsigned i = 0; i < count; i++) {
+      struct pipe_resource **slot = &ice->state.global_bindings[start_slot + i];
+
+      if (!resources || !resources[i]) {
+         pipe_resource_reference(slot, NULL);
+         continue;
+      }
+
+      pipe_resource_reference(slot, resources[i]);
+      struct crocus_resource *res = (void *) resources[i];
+      util_range_add(&res->base.b, &res->valid_buffer_range,
+                     0, res->base.b.width0);
+
+      if (!(res->bo->kflags & EXEC_OBJECT_PINNED)) {
+         /* Not created as OpenCL memory: nobody may still be using the old address */
+         for (int b = 0; b < ice->batch_count; b++)
+            crocus_batch_flush(&ice->batches[b]);
+         if (!crocus_bo_assign_fixed_vma(res->bo))
+            mesa_loge("crocus: out of GPU addresses for a global buffer");
+      }
+
+      uint64_t addr = 0;
+      memcpy(&addr, handles[i], sizeof(addr));
+      addr += res->bo->gtt_offset + res->offset;
+      memcpy(handles[i], &addr, sizeof(addr));
+   }
+}
+
+static void
 crocus_upload_compute_state(struct crocus_context *ice,
                             struct crocus_batch *batch,
                             const struct pipe_grid_info *grid)
 {
-   const uint64_t stage_dirty = ice->state.stage_dirty;
+   uint64_t stage_dirty = ice->state.stage_dirty;
    struct crocus_screen *screen = batch->screen;
    const struct intel_device_info *devinfo = &screen->devinfo;
    struct crocus_shader_state *shs = &ice->state.shaders[MESA_SHADER_COMPUTE];
@@ -8072,6 +8110,26 @@ crocus_upload_compute_state(struct crocus_context *ice,
    struct elk_cs_prog_data *cs_prog_data = (void *) prog_data;
    const struct intel_cs_dispatch_info dispatch =
       elk_cs_get_dispatch_info(devinfo, cs_prog_data, grid->block);
+
+   for (unsigned i = 0; i < CROCUS_MAX_GLOBAL_BINDINGS; i++) {
+      if (!ice->state.global_bindings[i])
+         break;
+      crocus_use_pinned_bo(batch, crocus_resource_bo(ice->state.global_bindings[i]), true);
+   }
+
+   /* Buffers with an address the frontend chose (SVM). */
+   for (unsigned i = 0; i < grid->num_globals; i++) {
+      struct crocus_resource *res = (void *) grid->globals[i];
+      util_range_add(&res->base.b, &res->valid_buffer_range,
+                     0, res->base.b.width0);
+      crocus_use_pinned_bo(batch, res->bo, true);
+   }
+
+   /* OpenCL only tells the size of __local arguments at launch. */
+   if (ice->state.variable_shared_mem != grid->variable_shared_mem) {
+      ice->state.variable_shared_mem = grid->variable_shared_mem;
+      stage_dirty |= CROCUS_STAGE_DIRTY_CS;
+   }
 
    crocus_update_surface_base_address(batch);
    if ((stage_dirty & CROCUS_STAGE_DIRTY_CONSTANTS_CS) && shs->sysvals_need_upload)
@@ -8184,8 +8242,9 @@ crocus_upload_compute_state(struct crocus_context *ice,
          idd.NumberofThreadsinGPGPUThreadGroup = dispatch.threads;
          idd.ConstantURBEntryReadLength = cs_prog_data->push.per_thread.regs;
          idd.BarrierEnable = cs_prog_data->uses_barrier;
-         idd.SharedLocalMemorySize = intel_compute_slm_encode_size(GFX_VER,
-                                                                   prog_data->total_shared);
+         idd.SharedLocalMemorySize =
+            intel_compute_slm_encode_size(GFX_VER, prog_data->total_shared +
+                                                   grid->variable_shared_mem);
 #if GFX_VERx10 >= 75
          idd.CrossThreadConstantDataReadLength = cs_prog_data->push.cross_thread.regs;
 #endif
@@ -8324,6 +8383,8 @@ crocus_destroy_state(struct crocus_context *ice)
    for (int i = 0; i < 16; i++)
       pipe_resource_reference(&ice->state.vertex_buffers[i].buffer.resource, NULL);
    pipe_resource_reference(&ice->state.grid_size.res, NULL);
+   for (int i = 0; i < CROCUS_MAX_GLOBAL_BINDINGS; i++)
+      pipe_resource_reference(&ice->state.global_bindings[i], NULL);
 
    pipe_resource_reference(&ice->state.index_buffer.res, NULL);
 }
@@ -9294,6 +9355,9 @@ genX(crocus_init_state)(struct crocus_context *ice)
    ctx->draw_vbo = crocus_draw_vbo;
    ctx->draw_vbo_buffers = util_draw_vbo_buffers;
    ctx->launch_grid = crocus_launch_grid;
+#if GFX_VER >= 7
+   ctx->set_global_binding = crocus_set_global_binding;
+#endif
 
    ctx->set_frontend_noop = crocus_set_frontend_noop;
 

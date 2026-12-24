@@ -193,6 +193,10 @@ crocus_init_shader_caps(struct crocus_screen *screen)
    }
 }
 
+/* One buffer must fit into the fixed or the SVM address range */
+#define CROCUS_MAX_CL_ALLOC (256ull << 20)
+#define CROCUS_CL_CLOCK_MHZ 1250 /* what OpenCL reports; Iris Pro 5200 in the i7-4980HQ */
+
 static void
 crocus_init_compute_caps(struct crocus_screen *screen)
 {
@@ -205,7 +209,10 @@ crocus_init_compute_caps(struct crocus_screen *screen)
 
    const uint32_t max_invocations = 32 * devinfo->max_cs_workgroup_threads;
 
-   caps->address_bits = 32;
+   /* Haswell addresses have 31 bits; kernels see them as 64-bit pointers like on
+    * every other rusticl device, the upper half is dropped on access.
+    */
+   caps->address_bits = devinfo->verx10 == 75 ? 64 : 32;
 
    caps->grid_dimension = 3;
 
@@ -227,6 +234,12 @@ crocus_init_compute_caps(struct crocus_screen *screen)
    caps->subgroup_sizes = ELK_SUBGROUP_SIZE;
 
    caps->max_variable_threads_per_block = max_invocations;
+
+   caps->max_subgroups = devinfo->max_cs_workgroup_threads;
+   caps->max_mem_alloc_size = CROCUS_MAX_CL_ALLOC;
+   caps->max_global_size = 1ull << 30;
+   caps->max_clock_frequency = CROCUS_CL_CLOCK_MHZ;
+   caps->max_compute_units = intel_device_info_eu_total(devinfo);
 }
 
 static void
@@ -291,7 +304,7 @@ crocus_init_screen_caps(struct crocus_screen *screen)
    caps->native_fence_fd = true;
    caps->polygon_stipple = true;
 
-   caps->int64 =
+   caps->int64 = devinfo->verx10 >= 75; /* lowered to 32 bit on Haswell */
    caps->shader_ballot =
    caps->packed_uniforms = devinfo->ver == 8;
 
@@ -442,6 +455,11 @@ crocus_init_screen_caps(struct crocus_screen *screen)
    caps->max_point_size =
    caps->max_point_size_aa = 255.0f;
 
+   if (devinfo->verx10 == 75) {
+      caps->min_vma = CROCUS_SVM_VMA_START;
+      caps->max_vma = CROCUS_SVM_VMA_END;
+   }
+
    caps->max_texture_anisotropy = 16.0f;
    caps->max_texture_lod_bias = 15.0f;
 }
@@ -484,6 +502,10 @@ static void
 crocus_query_memory_info(struct pipe_screen *pscreen,
                          struct pipe_memory_info *info)
 {
+   /* No memory of its own; this is what fits in the GPU's address space. */
+   memset(info, 0, sizeof(*info));
+   info->total_staging_memory = pscreen->compute_caps.max_global_size / 1024;
+   info->avail_staging_memory = info->total_staging_memory;
 }
 
 static struct disk_cache *
