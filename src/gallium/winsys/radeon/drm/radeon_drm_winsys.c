@@ -674,6 +674,8 @@ static bool do_winsys_init(struct radeon_drm_winsys *ws)
     * It should be large enough to hold at least 1 threadgroup. Use the minimum per-SA CU count.
     */
    const unsigned max_waves_per_tg = 1024 / 64; /* LLVM only supports 1024 threads per block */
+   ws->info.scratch_wavesize_granularity_shift = 10; /* units of 1 KB in TMPRING_SIZE */
+   ws->info.scratch_wavesize_granularity = 1024;
    ws->info.max_scratch_waves = MAX2(32 * ws->info.min_good_cu_per_sa * ws->info.max_sa_per_se *
                                      ws->info.num_se, max_waves_per_tg);
 
