@@ -38,6 +38,16 @@ Part of AdaptiveCpp's test suite was run (`develop` at the time, upstream libclc
 Whether those failures come from Mesa, libclc or AdaptiveCpp was not investigated. With Intel's own driver 23.43 all of them pass on the same GPU, except
 `group_x_of_ptr_function`, which crashes Intel's compiler. [OMPi](https://github.com/Foadsf/OMPi)'s OpenCL programs did not start: "Failed to create the library program".
 
+### Older version for Ubuntu 24.04's Mesa
+
+The tag [`haswell-opencl-25.2.8`](https://github.com/Foadsf/mesa/tree/haswell-opencl-25.2.8) has OpenCL on Haswell for Mesa 25.2.8, done in a different way: the hardware's
+bounds check also catches wild and null pointers. It was tested on an Intel HD 4400 only.
+
+### How close to Mesa's own code
+
+Checked on 2026-12-24 against Mesa's `main` (e99b71e8): the scratch fix, the shared virtual memory and the SPIR-V change apply as they are. The Haswell change
+conflicts in one build file, the Vulkan one in `radv_device.c` and `radv_physical_device.c`. None of them was built or tested on `main`.
+
 ## Build it beside your system's Mesa
 
 ```
