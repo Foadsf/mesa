@@ -127,6 +127,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .Int64 = true,
    .Int64Atomics = true,
    .Int64ImageEXT = true,
+   .FPFastMathModeINTEL = true, /* the extra bits are handled like the KHR ones */
    .IntegerFunctions2INTEL = true,
    .InterpolationFunction = true,
    .Kernel = true,
