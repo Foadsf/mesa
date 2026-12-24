@@ -18,11 +18,25 @@ without following [their rules](https://docs.mesa3d.org/submittingpatches.html).
 
 ## State
 
-Tested only on an Intel Iris Pro 5200 (Haswell GT3e) and an AMD Radeon R9 M370X (Cape Verde), Linux 7.0, December 2026: OpenCL C, SPIR-V, shared virtual
+Fully tested only on an Intel Iris Pro 5200 (Haswell GT3e) and an AMD Radeon R9 M370X (Cape Verde), Linux 7.0, December 2026: OpenCL C, SPIR-V, shared virtual
 memory, SYCL and OpenMP offload, Vulkan and OpenGL compute, with every result compared to a known answer.
 
 Not tested: Vulkan graphics or windows, conformance tests, double precision, images, other GPUs. An early version of the Vulkan part
 hung the GPU once. **Save your work before you try it, and don't replace your system's Mesa with it.**
+
+### Also tried: Intel UHD Graphics 620 (Whiskey Lake, `iris` driver)
+
+Built with `-Dgallium-drivers=iris -Dvulkan-drivers=`, run with `RUSTICL_ENABLE=iris`, December 2026. Only `spirv: accept FPFastMathModeINTEL` matters for
+this GPU: without it no SYCL kernel from AdaptiveCpp builds, with it they run. OpenCL C and SPIR-V programs gave correct results.
+
+Part of AdaptiveCpp's test suite was run (`develop` at the time, upstream libclc 18, not Mesa's patched one):
+
+* **All passed:** USM, buffers, kernel invocation, atomics, fill, queues, items, reductions, extensions, `half`, relational functions, group barrier.
+* **Wrong results:** `group_reduce_mul` (4 of 5 types, zeros with a local size of 25), `group_x_of_ptr_function`, `incomplete_subgroup`.
+* **Crashed:** 3 accessor tests and 3 explicit copy tests.
+
+Whether those failures come from Mesa, libclc or AdaptiveCpp was not investigated. With Intel's own driver 23.43 all of them pass on the same GPU, except
+`group_x_of_ptr_function`, which crashes Intel's compiler. [OMPi](https://github.com/Foadsf/OMPi)'s OpenCL programs did not start: "Failed to create the library program".
 
 ## Build it beside your system's Mesa
 
