@@ -45,7 +45,8 @@ bounds check also catches wild and null pointers. It was tested on an Intel HD 4
 
 ### How close to Mesa's own code
 
-Checked on 2026-12-24 against Mesa's `main` (e99b71e8): the scratch fix, the shared virtual memory and the SPIR-V change apply as they are. The Haswell change
+Checked on 2026-12-24 against Mesa's `main` (e99b71e8): the scratch fix and the shared virtual memory apply as they are. The SPIR-V change isn't needed there: Mesa
+added it itself on 2026-12-21. The Haswell change
 conflicts in one build file, the Vulkan one in `radv_device.c` and `radv_physical_device.c`. None of them was built or tested on `main`.
 
 ## Build it beside your system's Mesa
