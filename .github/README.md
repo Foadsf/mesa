@@ -27,7 +27,7 @@ hung the GPU once. **Save your work before you try it, and don't replace your sy
 ### Also tried: Intel UHD Graphics 620 (Whiskey Lake, `iris` driver)
 
 Built with `-Dgallium-drivers=iris -Dvulkan-drivers=`, run with `RUSTICL_ENABLE=iris`, December 2026. Only `spirv: accept FPFastMathModeINTEL` matters for
-this GPU: without it no SYCL kernel from AdaptiveCpp builds, with it they run. OpenCL C and SPIR-V programs gave correct results.
+this GPU: without it our SYCL test program (AdaptiveCpp) failed to build its kernel, with it the results are correct. OpenCL C and SPIR-V programs gave correct results.
 
 Part of AdaptiveCpp's test suite was run (`develop` at the time, upstream libclc 18, not Mesa's patched one):
 
