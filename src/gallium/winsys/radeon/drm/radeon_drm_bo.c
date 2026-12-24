@@ -28,6 +28,9 @@ radeon_winsys_bo_create(struct radeon_winsys *rws,
                         enum radeon_bo_domain domain,
                         enum radeon_bo_flag flags);
 
+static bool
+radeon_buffer_assign_vma(struct radeon_winsys *rws, struct pb_buffer_lean *buf, uint64_t address);
+
 static inline struct radeon_bo *radeon_bo(struct pb_buffer_lean *bo)
 {
    return (struct radeon_bo *)bo;
@@ -402,7 +405,10 @@ void radeon_bo_destroy(void *winsys, struct pb_buffer_lean *_buf)
    if (bo->u.real.ptr)
       os_munmap(bo->u.real.ptr, bo->base.size);
 
-   if (rws->info.r600_has_virtual_memory) {
+   if (bo->no_vma) {
+      if (bo->va)
+         radeon_buffer_assign_vma(&rws->base, &bo->base, 0);
+   } else if (rws->info.r600_has_virtual_memory) {
       if (rws->va_unmap_working) {
          struct drm_radeon_gem_va va;
 
@@ -715,7 +721,9 @@ static struct radeon_bo *radeon_create_bo(struct radeon_drm_winsys *rws,
                           heap);
    }
 
-   if (rws->info.r600_has_virtual_memory) {
+   bo->no_vma = flags & RADEON_FLAG_NO_VMA;
+
+   if (rws->info.r600_has_virtual_memory && !bo->no_vma) {
       struct drm_radeon_gem_va va;
       unsigned va_gap_size;
 
@@ -1038,6 +1046,8 @@ radeon_winsys_bo_create(struct radeon_winsys *rws,
    struct radeon_drm_winsys *ws = radeon_drm_winsys(rws);
    struct radeon_bo *bo;
 
+   bool no_vma = flags & RADEON_FLAG_NO_VMA;
+   flags &= ~RADEON_FLAG_NO_VMA;
    radeon_canonicalize_bo_flags(&domain, &flags);
 
    assert(!(flags & RADEON_FLAG_SPARSE)); /* not supported */
@@ -1045,6 +1055,27 @@ radeon_winsys_bo_create(struct radeon_winsys *rws,
    /* Only 32-bit sizes are supported. */
    if (size > UINT_MAX)
       return NULL;
+
+   if (no_vma) {
+      /* Neither the slabs nor the cache: both hand out addresses. */
+      size = align64(size, ws->info.gart_page_size);
+      alignment = align(alignment, ws->info.gart_page_size);
+      flags = (flags & ~RADEON_FLAG_NO_INTERPROCESS_SHARING) | RADEON_FLAG_NO_VMA;
+
+      bo = radeon_create_bo(ws, size, alignment, domain, flags, -1);
+      if (!bo) {
+         pb_slabs_reclaim(&ws->bo_slabs);
+         pb_cache_release_all_buffers(&ws->bo_cache);
+         bo = radeon_create_bo(ws, size, alignment, domain, flags, -1);
+         if (!bo)
+            return NULL;
+      }
+      bo->u.real.use_reusable_pool = false;
+      mtx_lock(&ws->bo_handles_mutex);
+      _mesa_hash_table_insert(ws->bo_handles, (void*)(uintptr_t)bo->handle, bo);
+      mtx_unlock(&ws->bo_handles_mutex);
+      return &bo->base;
+   }
 
    int heap = radeon_get_heap_index(domain, flags);
 
@@ -1489,8 +1520,92 @@ static unsigned radeon_winsys_bo_get_reloc_offset(struct pb_buffer_lean *buf)
    return bo->va - bo->u.slab.real->va;
 }
 
+/* Shared virtual memory: a part of the 4 GB "32-bit" address space, which the
+ * driver itself hardly uses, is kept free for addresses chosen by the frontend.
+ */
+#define RADEON_SVM_VA_START (768ull << 20)
+#define RADEON_SVM_VA_END   (1ull << 32)
+
+static void radeon_va_range(struct radeon_winsys *rws, uint64_t *start, uint64_t *end)
+{
+   *start = RADEON_SVM_VA_START;
+   *end = RADEON_SVM_VA_END;
+}
+
+static struct pipe_vm_allocation *radeon_alloc_vm(struct radeon_winsys *rws,
+                                                  uint64_t start, uint64_t size)
+{
+   struct radeon_drm_winsys *ws = radeon_drm_winsys(rws);
+   struct pipe_vm_allocation *alloc;
+
+   if (start < RADEON_SVM_VA_START || start + size > RADEON_SVM_VA_END)
+      return NULL;
+
+   alloc = CALLOC_STRUCT(pipe_vm_allocation);
+   if (!alloc)
+      return NULL;
+
+   /* Everything from the start of the SVM range on is off limits for the driver. */
+   mtx_lock(&ws->vm32.mutex);
+   bool ok = ws->vm32.start <= RADEON_SVM_VA_START;
+   if (ok)
+      ws->vm32.end = RADEON_SVM_VA_START;
+   mtx_unlock(&ws->vm32.mutex);
+
+   if (!ok) {
+      FREE(alloc);
+      return NULL;
+   }
+   alloc->start = start;
+   alloc->size = size;
+   return alloc;
+}
+
+static void radeon_free_vm(struct radeon_winsys *rws, struct pipe_vm_allocation *alloc)
+{
+   /* The range stays reserved until the winsys goes away. */
+   FREE(alloc);
+}
+
+static bool
+radeon_buffer_assign_vma(struct radeon_winsys *rws, struct pb_buffer_lean *buf,
+                         uint64_t address)
+{
+   struct radeon_drm_winsys *ws = radeon_drm_winsys(rws);
+   struct radeon_bo *bo = radeon_bo(buf);
+   struct drm_radeon_gem_va va = {0};
+
+   assert(bo->no_vma);
+   if (!address && !bo->va)
+      return true;
+
+   va.handle = bo->handle;
+   va.vm_id = 0;
+   va.operation = address ? RADEON_VA_MAP : RADEON_VA_UNMAP;
+   va.flags = RADEON_VM_PAGE_READABLE |
+              RADEON_VM_PAGE_WRITEABLE |
+              RADEON_VM_PAGE_SNOOPED;
+   va.offset = address ? address : bo->va;
+
+   int r = drmCommandWriteRead(ws->ioctl_fd, DRM_RADEON_GEM_VA, &va, sizeof(va));
+   if (r || va.operation != RADEON_VA_RESULT_OK) {
+      fprintf(stderr, "radeon: can't %s address 0x%" PRIx64 " (%d)\n",
+              address ? "assign" : "release", (uint64_t)va.offset, r);
+      return false;
+   }
+
+   bo->va = address;
+   return true;
+}
+
 void radeon_drm_bo_init_functions(struct radeon_drm_winsys *ws)
 {
+   if (ws->info.r600_has_virtual_memory && ws->va_unmap_working) {
+      ws->base.va_range = radeon_va_range;
+      ws->base.alloc_vm = radeon_alloc_vm;
+      ws->base.free_vm = radeon_free_vm;
+      ws->base.buffer_assign_vma = radeon_buffer_assign_vma;
+   }
    ws->base.buffer_set_metadata = radeon_bo_set_metadata;
    ws->base.buffer_get_metadata = radeon_bo_get_metadata;
    ws->base.buffer_map = radeon_bo_map;

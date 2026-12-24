@@ -40,6 +40,7 @@ struct radeon_bo {
    uint32_t display_handle; /* GEM handle valid for rws->fd when it differs. */
    uint32_t flink_name;
    uint64_t va;
+   bool no_vma; /* RADEON_FLAG_NO_VMA: the frontend assigns va (SVM) */
    uint32_t hash;
    enum radeon_bo_domain initial_domain;
 
