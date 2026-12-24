@@ -12,7 +12,7 @@ if with_ld_version_script
 endif
 
 librusticl = shared_library(
-  'RusticlOpenCL',
+  'RusticlOpenCLHaswell',
   'rusticl_target.c',
   gnu_symbol_visibility : 'hidden',
   include_directories : [
