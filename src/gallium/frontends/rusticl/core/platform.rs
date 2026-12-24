@@ -187,6 +187,22 @@ impl Platform {
             |(min_a, max_a), (min_b, max_b)| (cmp::max(min_a, min_b), cmp::min(max_a, max_b)),
         )?;
 
+        // Devices with a small address space (Intel Gfx7.5) reserve a range for SVM up front. There
+        // is nothing else in it, so take all of it.
+        if end.get() <= 1 << 32 {
+            let size = NonZeroU64::new(end.get().checked_sub(start.get())?)?;
+
+            let mut allocs = Vec::new();
+            for dev in devs {
+                allocs.push(dev.screen().alloc_vm(start, size)?);
+            }
+
+            return Some(PlatformVM {
+                vm: Mutex::new(VM::new(start, size)),
+                _dev_allocs: allocs,
+            });
+        }
+
         // Allocate 1/8 of the available VM. No specific reason for this limit. Might have to bump
         // this later, but it's probably fine as there is plenty of VM available.
         let size = NonZeroU64::new((end.get() / 8).next_power_of_two())?;

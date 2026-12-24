@@ -40,6 +40,25 @@ struct util_debug_callback;
 #define CROCUS_BINDER_SIZE (64 * 1024)
 #define CROCUS_MAX_BINDERS 100
 
+/**
+ * OpenCL global memory window (Gfx7.5).
+ *
+ * Kernels use raw pointers, so buffers bound as global memory need a GPU
+ * address that does not change.  They are soft-pinned into this window, and
+ * the compiler turns every global access into an access to one raw buffer
+ * surface that covers it.
+ *
+ * i915 runs Haswell with an aliasing PPGTT: 2 GB shared by all processes and
+ * the display.  Scanout buffers live in the low, mappable part and the
+ * kernel's own contexts at the very top; the window stays clear of both.
+ *
+ * The first part is handed to the frontend for shared virtual memory (same
+ * address on the CPU), the rest is for ordinary buffers.
+ */
+#define CROCUS_GLOBAL_WINDOW_START  (1ull << 30)
+#define CROCUS_GLOBAL_WINDOW_SVM    (512ull << 20)
+#define CROCUS_GLOBAL_WINDOW_SIZE   (912ull << 20)
+
 struct crocus_bo {
    /**
     * Size in bytes of the buffer object.
@@ -91,6 +110,12 @@ struct crocus_bo {
    const char *name;
 
    uint64_t kflags;
+
+   /**
+    * Whether this buffer owns a range of the OpenCL global window (see
+    * CROCUS_GLOBAL_WINDOW_START) that must be given back when it is freed.
+    */
+   bool owns_window_range;
 
    /**
     * Kenel-assigned global name for this object
@@ -352,5 +377,8 @@ int crocus_bo_export_gem_handle_for_device(struct crocus_bo *bo, int drm_fd,
 uint32_t crocus_bo_export_gem_handle(struct crocus_bo *bo);
 
 int drm_ioctl(int fd, unsigned long request, void *arg);
+
+bool crocus_bo_pin_in_window(struct crocus_bo *bo);
+bool crocus_bo_pin_at(struct crocus_bo *bo, uint64_t address);
 
 #endif /* CROCUS_BUFMGR_H */

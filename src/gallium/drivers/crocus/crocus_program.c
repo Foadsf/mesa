@@ -2646,6 +2646,65 @@ crocus_get_scratch_space(struct crocus_context *ice,
 
 /* ------------------------------------------------------------------- */
 
+static nir_def *
+global_to_window_offset(nir_builder *b, nir_def *address)
+{
+   return nir_iadd_imm(b, nir_u2u32(b, address),
+                       -(int64_t)CROCUS_GLOBAL_WINDOW_START);
+}
+
+/* Gfx7.5 has no messages for 64-bit addresses.  All OpenCL global memory lives
+ * in one window, so access it as a raw buffer that starts there.  The
+ * hardware's bounds check then also catches wild and null pointers.
+ */
+static bool
+lower_global_access(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
+{
+   const unsigned slot = *(unsigned *)data;
+   nir_def *res = NULL;
+
+   b->cursor = nir_before_instr(&intrin->instr);
+
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant:
+      res = nir_load_ssbo(b, intrin->def.num_components, intrin->def.bit_size,
+                          nir_imm_int(b, slot),
+                          global_to_window_offset(b, intrin->src[0].ssa),
+                          .access = nir_intrinsic_access(intrin),
+                          .align_mul = nir_intrinsic_align_mul(intrin),
+                          .align_offset = nir_intrinsic_align_offset(intrin));
+      break;
+   case nir_intrinsic_store_global:
+      nir_store_ssbo(b, intrin->src[0].ssa, nir_imm_int(b, slot),
+                     global_to_window_offset(b, intrin->src[1].ssa),
+                     .write_mask = nir_intrinsic_write_mask(intrin),
+                     .access = nir_intrinsic_access(intrin),
+                     .align_mul = nir_intrinsic_align_mul(intrin),
+                     .align_offset = nir_intrinsic_align_offset(intrin));
+      break;
+   case nir_intrinsic_global_atomic:
+      res = nir_ssbo_atomic(b, intrin->def.bit_size, nir_imm_int(b, slot),
+                            global_to_window_offset(b, intrin->src[0].ssa),
+                            intrin->src[1].ssa,
+                            .atomic_op = nir_intrinsic_atomic_op(intrin));
+      break;
+   case nir_intrinsic_global_atomic_swap:
+      res = nir_ssbo_atomic_swap(b, intrin->def.bit_size, nir_imm_int(b, slot),
+                                 global_to_window_offset(b, intrin->src[0].ssa),
+                                 intrin->src[1].ssa, intrin->src[2].ssa,
+                                 .atomic_op = nir_intrinsic_atomic_op(intrin));
+      break;
+   default:
+      return false;
+   }
+
+   if (res)
+      nir_def_rewrite_uses(&intrin->def, res);
+   nir_instr_remove(&intrin->instr);
+   return true;
+}
+
 /**
  * The pipe->create_[stage]_state() driver hooks.
  *
@@ -2670,6 +2729,18 @@ crocus_create_uncompiled_shader(struct pipe_context *ctx,
      NIR_PASS(ish->needs_edge_flag, nir, crocus_fix_edge_flags);
    else
      ish->needs_edge_flag = false;
+
+   if (devinfo->verx10 == 75 && nir->info.stage == MESA_SHADER_COMPUTE) {
+      unsigned slot = nir->info.num_ssbos;
+      bool uses_global = false;
+
+      NIR_PASS(uses_global, nir, nir_shader_intrinsics_pass,
+               lower_global_access, nir_metadata_control_flow, &slot);
+      if (uses_global) {
+         nir->info.num_ssbos++;
+         ish->global_window_ssbo = slot + 1;
+      }
+   }
 
    struct elk_nir_compiler_opts opts = {};
    elk_preprocess_nir(screen->compiler, nir, &opts);
@@ -2893,8 +2964,15 @@ crocus_create_compute_state(struct pipe_context *ctx,
 
    struct crocus_context *ice = (void *) ctx;
    struct crocus_screen *screen = (void *) ctx->screen;
+   struct nir_shader *nir = (void *) state->prog;
+
+   /* OpenCL kernels are compute shaders to the backend. */
+   assert(nir->info.stage == MESA_SHADER_COMPUTE ||
+          nir->info.stage == MESA_SHADER_KERNEL);
+   nir->info.stage = MESA_SHADER_COMPUTE;
+
    struct crocus_uncompiled_shader *ish =
-      crocus_create_uncompiled_shader(ctx, (void *) state->prog, NULL);
+      crocus_create_uncompiled_shader(ctx, nir, NULL);
 
    ish->nos |= (1ull << CROCUS_NOS_TEXTURES);
    // XXX: disallow more than 64KB of shared variables
@@ -2907,6 +2985,20 @@ crocus_create_compute_state(struct pipe_context *ctx,
    }
 
    return ish;
+}
+
+static void
+crocus_get_compute_state_info(struct pipe_context *ctx, void *state,
+                              struct pipe_compute_state_object_info *info)
+{
+   struct crocus_screen *screen = (void *) ctx->screen;
+   struct crocus_uncompiled_shader *ish = state;
+
+   /* SIMD8 always compiles; wider variants can fail to allocate registers. */
+   info->max_threads = 8 * screen->devinfo.max_cs_workgroup_threads;
+   info->preferred_simd_size = 16;
+   info->simd_sizes = 8 | 16;
+   info->private_memory = ish->nir->scratch_size;
 }
 
 /**
@@ -3106,6 +3198,7 @@ crocus_init_program_functions(struct pipe_context *ctx)
    ctx->create_gs_state  = crocus_create_gs_state;
    ctx->create_fs_state  = crocus_create_fs_state;
    ctx->create_compute_state = crocus_create_compute_state;
+   ctx->get_compute_state_info = crocus_get_compute_state_info;
 
    ctx->delete_vs_state  = crocus_delete_vs_state;
    ctx->delete_tcs_state = crocus_delete_tcs_state;

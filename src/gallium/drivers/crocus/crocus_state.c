@@ -5173,6 +5173,28 @@ emit_ssbo_buffer(struct crocus_context *ice,
    return offset;
 }
 
+/* Raw buffer surface over all OpenCL global memory.  The buffers in it are
+ * pinned, so this needs no relocation.
+ */
+static uint32_t
+emit_global_window(struct crocus_batch *batch)
+{
+   struct isl_device *isl_dev = &batch->screen->isl_dev;
+   uint32_t offset = 0;
+
+   uint32_t *surf_state = stream_state(batch, isl_dev->ss.size,
+                                       isl_dev->ss.align, &offset);
+   isl_buffer_fill_state(isl_dev, surf_state,
+                         .address = CROCUS_GLOBAL_WINDOW_START,
+                         .size_B = CROCUS_GLOBAL_WINDOW_SIZE,
+                         .format = ISL_FORMAT_RAW,
+                         .swizzle = ISL_SWIZZLE_IDENTITY,
+                         .stride_B = 1,
+                         .mocs = isl_dev->mocs.internal);
+
+   return offset;
+}
+
 static uint32_t
 emit_sampler_view(struct crocus_context *ice,
                   struct crocus_batch *batch,
@@ -5475,7 +5497,10 @@ crocus_populate_binding_table(struct crocus_context *ice,
       s++;
    }
    foreach_surface_used(i, CROCUS_SURFACE_GROUP_SSBO) {
-      if (shs->ssbo[i].buffer)
+      const struct crocus_uncompiled_shader *ish = ice->shaders.uncompiled[stage];
+      if (ish && ish->global_window_ssbo == i + 1)
+         surf_offsets[s] = emit_global_window(batch);
+      else if (shs->ssbo[i].buffer)
          surf_offsets[s] = emit_ssbo_buffer(ice, batch, &shs->ssbo[i],
                                             !!(shs->writable_ssbos & (1 << i)));
       else
@@ -8154,7 +8179,8 @@ crocus_upload_compute_state(struct crocus_context *ice,
          idd.ConstantURBEntryReadLength = cs_prog_data->push.per_thread.regs;
          idd.BarrierEnable = cs_prog_data->uses_barrier;
          idd.SharedLocalMemorySize = intel_compute_slm_encode_size(GFX_VER,
-                                                                   prog_data->total_shared);
+                                                                   prog_data->total_shared +
+                                                                   grid->variable_shared_mem);
 #if GFX_VERx10 >= 75
          idd.CrossThreadConstantDataReadLength = cs_prog_data->push.cross_thread.regs;
 #endif
@@ -8252,6 +8278,44 @@ crocus_upload_compute_state(struct crocus_context *ice,
    batch->contains_draw = true;
 }
 
+#if GFX_VERx10 == 75
+/**
+ * The pipe->set_global_binding() driver hook: OpenCL global buffers.
+ */
+static void
+crocus_set_global_binding(struct pipe_context *ctx,
+                          unsigned start_slot, unsigned count,
+                          struct pipe_resource **resources,
+                          uint32_t **handles)
+{
+   struct crocus_context *ice = (struct crocus_context *) ctx;
+
+   assert(start_slot + count <= CROCUS_MAX_GLOBAL_BINDINGS);
+   for (unsigned i = 0; i < count; i++) {
+      struct pipe_resource **slot = &ice->state.global_bindings[start_slot + i];
+
+      if (!resources || !resources[i]) {
+         pipe_resource_reference(slot, NULL);
+         continue;
+      }
+
+      struct crocus_resource *res = (void *) resources[i];
+      assert(res->base.b.target == PIPE_BUFFER);
+      assert(res->bo->kflags & EXEC_OBJECT_PINNED);
+
+      pipe_resource_reference(slot, resources[i]);
+      util_range_add(&res->base.b, &res->valid_buffer_range,
+                     0, res->base.b.width0);
+      res->bind_history |= PIPE_BIND_GLOBAL;
+
+      uint64_t address = 0;
+      memcpy(&address, handles[i], sizeof(address));
+      address += res->bo->gtt_offset + res->offset;
+      memcpy(handles[i], &address, sizeof(address));
+   }
+}
+#endif /* GFX_VERx10 == 75 */
+
 #endif /* GFX_VER >= 7 */
 
 /**
@@ -8266,6 +8330,9 @@ crocus_destroy_state(struct crocus_context *ice)
    pipe_resource_reference(&ice->draw.derived_draw_params.res, NULL);
 
    free(ice->state.genx);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(ice->state.global_bindings); i++)
+      pipe_resource_reference(&ice->state.global_bindings[i], NULL);
 
    for (int i = 0; i < 4; i++) {
       pipe_so_target_reference(&ice->state.so_target[i], NULL);
@@ -9263,6 +9330,9 @@ genX(crocus_init_state)(struct crocus_context *ice)
    ctx->surface_destroy = crocus_surface_destroy;
    ctx->draw_vbo = crocus_draw_vbo;
    ctx->launch_grid = crocus_launch_grid;
+#if GFX_VERx10 == 75
+   ctx->set_global_binding = crocus_set_global_binding;
+#endif
 
    ctx->set_frontend_noop = crocus_set_frontend_noop;
 

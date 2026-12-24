@@ -225,6 +225,17 @@ crocus_init_compute_caps(struct crocus_screen *screen)
    caps->subgroup_sizes = ELK_SUBGROUP_SIZE;
 
    caps->max_variable_threads_per_block = max_invocations;
+
+   if (devinfo->verx10 == 75) {
+      /* Pointers are 64 bits wide, as SPIR-V from most compilers expects.
+       * Their upper half is always zero.
+       */
+      caps->address_bits = 64;
+      caps->max_global_size = CROCUS_GLOBAL_WINDOW_SIZE;
+      caps->max_mem_alloc_size = 256ull << 20;
+      caps->max_compute_units = devinfo->subslice_total;
+      caps->max_clock_frequency = 1100;
+   }
 }
 
 static void
@@ -414,6 +425,12 @@ crocus_init_screen_caps(struct crocus_screen *screen)
       PIPE_CONTEXT_PRIORITY_HIGH;
 
    caps->frontend_noop = true;
+   caps->uma = true;
+
+   if (devinfo->verx10 == 75) {
+      caps->min_vma = CROCUS_GLOBAL_WINDOW_START;
+      caps->max_vma = CROCUS_GLOBAL_WINDOW_START + CROCUS_GLOBAL_WINDOW_SVM;
+   }
    // XXX: don't hardcode 00:00:02.0 PCI here
    caps->pci_group = 0;
    caps->pci_bus = 0;
@@ -479,6 +496,12 @@ static void
 crocus_query_memory_info(struct pipe_screen *pscreen,
                          struct pipe_memory_info *info)
 {
+   struct crocus_screen *screen = (struct crocus_screen *)pscreen;
+
+   /* What OpenCL can allocate, not the size of the system's memory. */
+   memset(info, 0, sizeof(*info));
+   if (screen->devinfo.verx10 == 75)
+      info->total_staging_memory = CROCUS_GLOBAL_WINDOW_SIZE / 1024;
 }
 
 static const struct nir_shader_compiler_options *

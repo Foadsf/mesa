@@ -508,7 +508,27 @@ crocus_launch_grid(struct pipe_context *ctx, const struct pipe_grid_info *grid)
       ice->state.shaders[MESA_SHADER_COMPUTE].sysvals_need_upload = true;
    }
 
+   if (ice->state.last_variable_shared_mem != grid->variable_shared_mem) {
+      ice->state.last_variable_shared_mem = grid->variable_shared_mem;
+      ice->state.stage_dirty |= CROCUS_STAGE_DIRTY_CS;
+   }
+
    crocus_update_grid_size_resource(ice, grid);
+
+   /* Kernels reach these through pointers, so nothing else in the batch
+    * refers to them.  Assume that all of them are written.
+    */
+   for (unsigned i = 0; i < ARRAY_SIZE(ice->state.global_bindings); i++) {
+      struct crocus_resource *res = (void *) ice->state.global_bindings[i];
+      if (res)
+         crocus_use_pinned_bo(batch, res->bo, true);
+   }
+   for (unsigned i = 0; i < grid->num_globals; i++) {
+      struct crocus_resource *res = (void *) grid->globals[i];
+      util_range_add(&res->base.b, &res->valid_buffer_range,
+                     0, res->base.b.width0);
+      crocus_use_pinned_bo(batch, res->bo, true);
+   }
 
    if (ice->state.compute_predicate) {
       screen->vtbl.emit_compute_predicate(batch);

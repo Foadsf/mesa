@@ -160,6 +160,9 @@ struct crocus_bufmgr {
     */
    struct list_head zombie_list;
 
+   /** Free ranges of the OpenCL global window, without the SVM part. */
+   struct util_vma_heap window_heap;
+
    bool has_llc:1;
    bool has_mmap_offset:1;
    bool has_tiling_uapi:1;
@@ -637,6 +640,59 @@ bo_close(struct crocus_bo *bo)
    free(bo);
 }
 
+/* Forget a fixed address, so that the buffer can move again. */
+static void
+bo_unpin_locked(struct crocus_bo *bo)
+{
+   if (bo->owns_window_range) {
+      util_vma_heap_free(&bo->bufmgr->window_heap, bo->gtt_offset, bo->size);
+      bo->owns_window_range = false;
+   }
+   bo->kflags &= ~EXEC_OBJECT_PINNED;
+}
+
+/** Give a buffer a fixed address of its own in the OpenCL global window. */
+bool
+crocus_bo_pin_in_window(struct crocus_bo *bo)
+{
+   struct crocus_bufmgr *bufmgr = bo->bufmgr;
+
+   assert(!(bo->kflags & EXEC_OBJECT_PINNED));
+
+   simple_mtx_lock(&bufmgr->lock);
+   uint64_t address = util_vma_heap_alloc(&bufmgr->window_heap, bo->size, 4096);
+   if (address) {
+      bo->gtt_offset = address;
+      bo->kflags |= EXEC_OBJECT_PINNED;
+      bo->owns_window_range = true;
+   }
+   simple_mtx_unlock(&bufmgr->lock);
+
+   return address != 0;
+}
+
+/**
+ * Pin a buffer at an address chosen by the frontend (SVM), or release that
+ * address again with 0.
+ */
+bool
+crocus_bo_pin_at(struct crocus_bo *bo, uint64_t address)
+{
+   if (address == 0) {
+      bo->kflags &= ~EXEC_OBJECT_PINNED;
+      return true;
+   }
+
+   if (address < CROCUS_GLOBAL_WINDOW_START ||
+       address + bo->size > CROCUS_GLOBAL_WINDOW_START + CROCUS_GLOBAL_WINDOW_SVM ||
+       address % 4096)
+      return false;
+
+   bo->gtt_offset = address;
+   bo->kflags |= EXEC_OBJECT_PINNED;
+   return true;
+}
+
 static void
 bo_free(struct crocus_bo *bo)
 {
@@ -708,6 +764,8 @@ bo_unreference_final(struct crocus_bo *bo, time_t time)
    struct bo_cache_bucket *bucket;
 
    DBG("bo_unreference final: %d (%s)\n", bo->gem_handle, bo->name);
+
+   bo_unpin_locked(bo);
 
    bucket = NULL;
    if (bo->reusable)
@@ -1622,6 +1680,10 @@ crocus_bufmgr_create(struct intel_device_info *devinfo, int fd, bool bo_reuse)
    simple_mtx_init(&bufmgr->lock, mtx_plain);
 
    list_inithead(&bufmgr->zombie_list);
+
+   util_vma_heap_init(&bufmgr->window_heap,
+                      CROCUS_GLOBAL_WINDOW_START + CROCUS_GLOBAL_WINDOW_SVM,
+                      CROCUS_GLOBAL_WINDOW_SIZE - CROCUS_GLOBAL_WINDOW_SVM);
 
    bufmgr->has_llc = devinfo->has_llc;
    bufmgr->has_tiling_uapi = devinfo->has_tiling_uapi;

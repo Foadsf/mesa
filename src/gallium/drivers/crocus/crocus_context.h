@@ -47,6 +47,7 @@ struct blorp_params;
 /* CROCUS_MAX_ABOS and CROCUS_MAX_SSBOS must be the same. */
 #define CROCUS_MAX_ABOS 16
 #define CROCUS_MAX_SSBOS 16
+#define CROCUS_MAX_GLOBAL_BINDINGS 128
 #define CROCUS_MAX_VIEWPORTS 16
 #define CROCUS_MAX_CLIP_PLANES 8
 
@@ -320,6 +321,9 @@ struct crocus_uncompiled_shader {
    bool compiled_once;
 
    bool needs_edge_flag;
+
+   /** SSBO slot + 1 that stands for the OpenCL global window, 0 if unused. */
+   unsigned global_window_ssbo;
 
    /** Constant data scraped from the shader by nir_opt_large_constants */
    struct pipe_resource *const_data;
@@ -596,6 +600,12 @@ struct crocus_context {
 
       /** The last compute group size */
       uint32_t last_block[3];
+
+      /** OpenCL __local kernel arguments of the last grid (bytes). */
+      uint32_t last_variable_shared_mem;
+
+      /** OpenCL global buffers the next grid may access. */
+      struct pipe_resource *global_bindings[CROCUS_MAX_GLOBAL_BINDINGS];
 
       /** The last compute grid size */
       uint32_t last_grid[3];

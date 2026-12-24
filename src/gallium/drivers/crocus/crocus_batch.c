@@ -372,6 +372,18 @@ crocus_use_bo(struct crocus_batch *batch, struct crocus_bo *bo, bool writable)
    return &batch->validation_list[batch->exec_count - 1];
 }
 
+/**
+ * Add a buffer that is pinned at a fixed address (EXEC_OBJECT_PINNED) to the
+ * batch.  Shaders reach it by that address, so there is no relocation for it.
+ */
+void
+crocus_use_pinned_bo(struct crocus_batch *batch, struct crocus_bo *bo,
+                     bool writable)
+{
+   assert(bo->kflags & EXEC_OBJECT_PINNED);
+   crocus_use_bo(batch, bo, writable);
+}
+
 static uint64_t
 emit_reloc(struct crocus_batch *batch,
            struct crocus_reloc_list *rlist, uint32_t offset,

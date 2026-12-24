@@ -601,6 +601,21 @@ crocus_resource_alloc_separate_aux(struct crocus_screen *screen,
    return true;
 }
 
+/* OpenCL global memory needs a fixed address; SVM gets its own from the
+ * frontend later, through resource_assign_vma().
+ */
+static bool
+crocus_pin_global_buffer(const struct crocus_screen *screen,
+                         struct crocus_resource *res,
+                         const struct pipe_resource *templ)
+{
+   if (screen->devinfo.verx10 != 75 || !(templ->bind & PIPE_BIND_GLOBAL) ||
+       (templ->flags & PIPE_RESOURCE_FLAG_FRONTEND_VM))
+      return true;
+
+   return crocus_bo_pin_in_window(res->bo);
+}
+
 static struct pipe_resource *
 crocus_resource_create_for_buffer(struct pipe_screen *pscreen,
                                   const struct pipe_resource *templ)
@@ -620,7 +635,7 @@ crocus_resource_create_for_buffer(struct pipe_screen *pscreen,
    const char *name = templ->target == PIPE_BUFFER ? "buffer" : "miptree";
 
    res->bo = crocus_bo_alloc(screen->bufmgr, name, templ->width0);
-   if (!res->bo) {
+   if (!res->bo || !crocus_pin_global_buffer(screen, res, templ)) {
       crocus_resource_destroy(pscreen, &res->base.b);
       return NULL;
    }
@@ -766,6 +781,11 @@ crocus_resource_from_user_memory(struct pipe_screen *pscreen,
                                       user_memory, templ->width0);
    if (!res->bo) {
       free(res);
+      return NULL;
+   }
+
+   if (!crocus_pin_global_buffer(screen, res, templ)) {
+      crocus_resource_destroy(pscreen, &res->base.b);
       return NULL;
    }
 
@@ -1093,6 +1113,10 @@ crocus_invalidate_resource(struct pipe_context *ctx,
 
    /* We can't reallocate memory we didn't allocate in the first place. */
    if (res->bo->userptr)
+      return;
+
+   /* OpenCL kernels hold pointers to it, so its address must not change. */
+   if (res->bo->kflags & EXEC_OBJECT_PINNED)
       return;
 
    struct crocus_bo *old_bo = res->bo;
@@ -1920,6 +1944,36 @@ crocus_memobj_destroy(struct pipe_screen *pscreen,
    free(memobj);
 }
 
+static struct pipe_vm_allocation *
+crocus_alloc_vm(struct pipe_screen *pscreen, uint64_t start, uint64_t size)
+{
+   /* The SVM part of the window is reserved for exactly this. */
+   if (start < CROCUS_GLOBAL_WINDOW_START ||
+       start + size > CROCUS_GLOBAL_WINDOW_START + CROCUS_GLOBAL_WINDOW_SVM)
+      return NULL;
+
+   struct pipe_vm_allocation *res = CALLOC_STRUCT(pipe_vm_allocation);
+   if (res) {
+      res->start = start;
+      res->size = size;
+   }
+   return res;
+}
+
+static void
+crocus_free_vm(struct pipe_screen *pscreen, struct pipe_vm_allocation *alloc)
+{
+   FREE(alloc);
+}
+
+static bool
+crocus_resource_assign_vma(struct pipe_screen *pscreen,
+                           struct pipe_resource *presource, uint64_t address)
+{
+   assert(presource->flags & PIPE_RESOURCE_FLAG_FRONTEND_VM);
+   return crocus_bo_pin_at(((struct crocus_resource *)presource)->bo, address);
+}
+
 void
 crocus_init_screen_resource_functions(struct pipe_screen *pscreen)
 {
@@ -1931,6 +1985,11 @@ crocus_init_screen_resource_functions(struct pipe_screen *pscreen)
       crocus_resource_create_with_modifiers;
    pscreen->resource_create = u_transfer_helper_resource_create;
    pscreen->resource_from_user_memory = crocus_resource_from_user_memory;
+   if (((struct crocus_screen *)pscreen)->devinfo.verx10 == 75) {
+      pscreen->alloc_vm = crocus_alloc_vm;
+      pscreen->free_vm = crocus_free_vm;
+      pscreen->resource_assign_vma = crocus_resource_assign_vma;
+   }
    pscreen->resource_from_handle = crocus_resource_from_handle;
    pscreen->resource_from_memobj = crocus_resource_from_memobj;
    pscreen->resource_get_handle = crocus_resource_get_handle;
