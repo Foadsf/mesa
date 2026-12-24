@@ -227,6 +227,8 @@ if not with_platform_windows
     'winsys/amdgpu/radv_amdgpu_winsys.c',
     'winsys/amdgpu/radv_amdgpu_winsys.h',
     'winsys/amdgpu/radv_amdgpu_winsys_public.h',
+    'winsys/radeon/radv_radeon_drm.c',
+    'winsys/radeon/radv_radeon_drm.h',
   )
 endif
 

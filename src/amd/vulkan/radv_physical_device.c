@@ -40,6 +40,7 @@ typedef void *drmDevicePtr;
 #include "drm-uapi/amdgpu_drm.h"
 #include "util/os_drm.h"
 #include "winsys/amdgpu/radv_amdgpu_winsys_public.h"
+#include "winsys/radeon/radv_radeon_drm.h"
 #endif
 #include "git_sha1.h"
 
@@ -2631,6 +2632,8 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
          fd = -1;
       }
 #endif
+   } else if (!strcmp(version->name, "radeon")) {
+      drm_device_type = RADV_DRM_DEVICE_RADEON;
    } else
 #ifdef HAVE_AMDGPU_VIRTIO
       if (!strcmp(version->name, "virtio_gpu")) {
@@ -2641,7 +2644,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
       drmFreeVersion(version);
       close(fd);
 
-      return vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER, "Device '%s' is not using the AMDGPU kernel driver: %m",
+      return vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER, "Device '%s' is not using the AMDGPU or radeon kernel driver: %m",
                        path);
    }
    drmFreeVersion(version);
@@ -2677,7 +2680,10 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
 
    struct radeon_winsys_info winsys_info;
 
-   result = radv_amdgpu_winsys_query_info(fd, instance->debug_flags, is_virtio, &winsys_info);
+   if (drm_device_type == RADV_DRM_DEVICE_RADEON)
+      result = radv_radeon_drm_query_info(fd, instance->debug_flags, &winsys_info);
+   else
+      result = radv_amdgpu_winsys_query_info(fd, instance->debug_flags, is_virtio, &winsys_info);
    if (result != VK_SUCCESS) {
       result = vk_errorf(instance, result, "failed to query GPU info");
       goto fail;
@@ -2708,7 +2714,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
    pdev->sync_types[num_sync_types++] = NULL;
    pdev->vk.supported_sync_types = pdev->sync_types;
 
-   if (instance->vk.enabled_extensions.KHR_display) {
+   if (instance->vk.enabled_extensions.KHR_display && drm_device_type != RADV_DRM_DEVICE_RADEON) {
       pdev->wsi_master_fd = open(drm_device->nodes[DRM_NODE_PRIMARY], O_RDWR | O_CLOEXEC);
       if (pdev->wsi_master_fd >= 0) {
          uint32_t accel_working = 0;
@@ -3268,6 +3274,22 @@ radv_query_heap_info(struct radv_physical_device *pdev, struct radeon_winsys_hea
    int r;
 
    memset(heap_info, 0, sizeof(*heap_info));
+
+   if (pdev->drm_device_type == RADV_DRM_DEVICE_RADEON) {
+      drmDevicePtr drm_device;
+
+      if (drmGetDeviceFromDevId(pdev->render_devid, 0, &drm_device))
+         return;
+
+      const int fd = open(drm_device->nodes[DRM_NODE_RENDER], O_RDWR | O_CLOEXEC);
+      drmFreeDevice(&drm_device);
+      if (fd < 0)
+         return;
+      if (radv_radeon_drm_query_heap_info(fd, heap_info))
+         fprintf(stderr, "radv: Failed to query heap info.\n");
+      close(fd);
+      return;
+   }
 
    simple_mtx_lock(&pdev->drm_device_mtx);
    radv_create_drm_device_locked(pdev);

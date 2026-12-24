@@ -36,6 +36,7 @@
 #include "vk_util.h"
 #ifndef _WIN32
 #include "winsys/amdgpu/radv_amdgpu_winsys_public.h"
+#include "winsys/radeon/radv_radeon_drm.h"
 #endif
 #include "util/mesa-blake3.h"
 #include "util/u_atomic.h"
@@ -1352,7 +1353,8 @@ radv_create_winsys(struct radv_device *device)
    int fd = -1;
    int r;
 
-   if (pdev->drm_device_type == RADV_DRM_DEVICE_AMDGPU || pdev->drm_device_type == RADV_DRM_DEVICE_VIRTIO) {
+   if (pdev->drm_device_type == RADV_DRM_DEVICE_AMDGPU || pdev->drm_device_type == RADV_DRM_DEVICE_VIRTIO ||
+       pdev->drm_device_type == RADV_DRM_DEVICE_RADEON) {
       r = drmGetDeviceFromDevId(pdev->render_devid, 0, &drm_device);
       if (r)
          return VK_ERROR_INITIALIZATION_FAILED;
@@ -1368,8 +1370,11 @@ radv_create_winsys(struct radv_device *device)
    const bool is_virtio =
       pdev->drm_device_type == RADV_DRM_DEVICE_AMDGPU_VPIPE || pdev->drm_device_type == RADV_DRM_DEVICE_VIRTIO;
 
-   result = radv_amdgpu_winsys_create(fd, &pdev->info, instance->debug_flags, instance->perftest_flags, is_virtio,
-                                      &device->ws);
+   if (pdev->drm_device_type == RADV_DRM_DEVICE_RADEON)
+      result = radv_radeon_drm_winsys_create(fd, &pdev->info, instance->debug_flags, &device->ws);
+   else
+      result = radv_amdgpu_winsys_create(fd, &pdev->info, instance->debug_flags, instance->perftest_flags, is_virtio,
+                                         &device->ws);
 
    if (fd != -1)
       close(fd);
